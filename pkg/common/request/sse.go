@@ -22,7 +22,6 @@ import (
 	"math"
 	"net/http"
 	"strings"
-	"unicode/utf8"
 )
 
 // sseDataField is the SSE data field name. SSEDataPrefix is the wire form
@@ -31,9 +30,6 @@ var sseDataField = []byte(strings.TrimSuffix(SSEDataPrefix, " "))
 
 // IsEventStream reports whether a content-type header value is text/event-stream.
 func IsEventStream(contentType string) bool {
-	if contentType == MediaTypeEventStream {
-		return true
-	}
 	mediaType, _, _ := strings.Cut(contentType, ";")
 	return strings.EqualFold(strings.TrimSpace(mediaType), MediaTypeEventStream)
 }
@@ -55,22 +51,6 @@ func SSEDataPayload(line []byte) ([]byte, bool) {
 // SSEIsDone reports whether a data payload is the [DONE] terminator that ends
 // an OpenAI-compatible stream, tolerating the padding a server may emit.
 func SSEIsDone(payload []byte) bool {
-	if len(payload) < len(SSEDoneMarker) {
-		return false
-	}
-	if len(payload) == len(SSEDoneMarker) {
-		return bytes.Equal(payload, []byte(SSEDoneMarker))
-	}
-	// Fast rejection: a payload that cannot start the terminator once trimmed
-	// is not done. Bytes >= 0x80 fall through because byte trimming also strips
-	// the Unicode spaces, whose first byte is >= 0x80.
-	if payload[0] < utf8.RuneSelf && payload[0] != '[' {
-		switch payload[0] {
-		case ' ', '\t', '\n', '\v', '\f', '\r':
-		default:
-			return false
-		}
-	}
 	return bytes.Equal(bytes.TrimSpace(payload), []byte(SSEDoneMarker))
 }
 
@@ -113,8 +93,6 @@ var (
 	sseTypeName  = []byte(`"type"`)
 )
 
-var sseErrorMatcher = NewLiteralMatcher(sseErrorName)
-
 // jsonSpace is the whitespace JSON allows between tokens.
 const jsonSpace = " \t\r\n"
 
@@ -134,7 +112,7 @@ type sseErrorObject struct {
 // event reads "error":null, and neither matches.
 func sseMayHoldErrorFrame(data []byte) bool {
 	for off := 0; ; {
-		i := sseErrorMatcher.Index(data[off:])
+		i := bytes.Index(data[off:], sseErrorName)
 		if i < 0 {
 			return false
 		}

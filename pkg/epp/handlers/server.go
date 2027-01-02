@@ -167,9 +167,6 @@ const (
 type recvResult struct {
 	req *extProcPb.ProcessingRequest
 	err error
-	// ctrl marks a wake-up sent by the watcher when the response stream's
-	// cancellation context closes.
-	ctrl bool
 }
 
 func sendImmediateResponse(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, logger logr.Logger, resp *extProcPb.ProcessingResponse) error {
@@ -269,21 +266,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	recvCh := make(chan recvResult)
 	readerDone := make(chan struct{})
 	defer close(readerDone)
+	streamDone := srv.Context().Done()
 	go func() {
 		for {
 			req, err := srv.Recv()
-			msg := recvResult{req: req, err: err}
-			// A slot that is free takes the frame without a select; otherwise
-			// wait for the slot or for Process to return. A canceled stream
-			// surfaces through Recv itself.
 			select {
-			case recvCh <- msg:
-			default:
-				select {
-				case recvCh <- msg:
-				case <-readerDone:
-					return
-				}
+			case recvCh <- recvResult{req: req, err: err}:
+			case <-readerDone:
+				return
+			case <-streamDone:
+				return
 			}
 			if err != nil {
 				return
@@ -291,64 +283,36 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}()
 
-	ctxDone := ctx.Done()
-	// stopCh is the one cancellation channel watched while the stream is
-	// idle: the caller context until response processing starts, then the
-	// eviction-aware session context, which is derived from the caller
-	// context and so also closes with it.
-	stopCh := ctxDone
-	evictionWatched := false
-	// Once response processing starts, cancellation is delivered through
-	// recvCh by the watcher below, so the hot loop blocks on a plain receive
-	// instead of going through the multi-way select for every frame.
-	watchedReceive := false
-	// stopStream handles stopCh or a watcher wake-up. It reports whether the
-	// stream ends and with what error; otherwise ctxDone alone is still watched.
-	stopStream := func() (bool, error) {
-		if evictionWatched {
-			if reply := sess.EvictionReply(); reply != nil {
-				return true, srv.Send(localReplyToImmediateResponse(reply))
-			}
-			if ctx.Err() != nil {
-				return true, ctx.Err()
-			}
-			evictionWatched = false
-			stopCh = ctxDone
-			return false, nil
-		}
-		return true, ctx.Err()
-	}
+	var sessDone <-chan struct{}
 
 	for {
-		var result recvResult
-		if watchedReceive {
-			result = <-recvCh
-			if result.ctrl {
-				if stop, err := stopStream(); stop {
-					return err
-				}
-				continue
+		var req *extProcPb.ProcessingRequest
+		var recvErr error
+
+		select {
+		case result := <-recvCh:
+			req = result.req
+			recvErr = result.err
+		case <-bodyTimeoutC:
+			stopBodyTimer()
+			err := errcommon.Error{
+				Code: errcommon.RequestTimeout,
+				Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
 			}
-		} else {
-			select {
-			case result = <-recvCh:
-			case <-bodyTimeoutC:
-				stopBodyTimer()
-				err := errcommon.Error{
-					Code: errcommon.RequestTimeout,
-					Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
-				}
-				sess.RecordError(err)
-				return sendRequestError(ctx, srv, sess, logger, err)
-			case <-stopCh:
-				if stop, err := stopStream(); stop {
-					return err
-				}
-				continue
+			sess.RecordError(err)
+			return sendRequestError(ctx, srv, sess, logger, err)
+		case <-sessDone:
+			if reply := sess.EvictionReply(); reply != nil {
+				return srv.Send(localReplyToImmediateResponse(reply))
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			sessDone = nil
+			continue
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		req := result.req
-		recvErr := result.err
 
 		if recvErr == io.EOF || status.Code(recvErr) == codes.Canceled {
 			return nil
@@ -384,10 +348,6 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			action, err = sess.OnRequestHeaders(hdrCtx, reqIn.toEngineInput(v.RequestHeaders.GetEndOfStream()))
 			if callCtx := sess.CallContext(); callCtx != nil {
 				ctx = callCtx
-				ctxDone = ctx.Done()
-				if !evictionWatched {
-					stopCh = ctxDone
-				}
 				logger = sess.Logger()
 				loggerTrace = logger.V(logutil.TRACE)
 			}
@@ -532,32 +492,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					return nil
 				}
 				if !decision.SkipResponseProcessing {
-					evictCh := sess.Context().Done()
-					stopCh = evictCh
-					evictionWatched = true
-					watchedReceive = true
-					go func(evictCh, callerDone <-chan struct{}) {
-						select {
-						case <-evictCh:
-						case <-readerDone:
-							return
-						}
-						select {
-						case recvCh <- recvResult{ctrl: true}:
-						case <-readerDone:
-							return
-						}
-						// After an eviction with no reply the caller context
-						// is still watched, as before.
-						select {
-						case <-callerDone:
-							select {
-							case recvCh <- recvResult{ctrl: true}:
-							case <-readerDone:
-							}
-						case <-readerDone:
-						}
-					}(evictCh, ctxDone)
+					sessDone = sess.Context().Done()
 				}
 				st.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
 				bodyToSend := decision.MutatedBody

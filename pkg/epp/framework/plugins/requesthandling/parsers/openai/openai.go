@@ -1172,9 +1172,8 @@ func usageFromFields(fields map[string]any) *request.Usage {
 }
 
 var (
-	usageKey        = []byte(`"` + reqcommon.FieldUsage + `"`)
-	usageKeyMatcher = reqcommon.NewLiteralMatcher(usageKey)
-	jsonNull        = []byte("null")
+	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
+	jsonNull = []byte("null")
 )
 
 // hasUsageObject reports whether payload contains a JSON "usage" property whose
@@ -1183,7 +1182,7 @@ var (
 func hasUsageObject(payload []byte) bool {
 	rest := payload
 	for {
-		idx := usageKeyMatcher.Index(rest)
+		idx := bytes.Index(rest, usageKey)
 		if idx < 0 {
 			return false
 		}
@@ -1244,25 +1243,9 @@ func extractUsageAndCount(responseBytes []byte) (*request.Usage, int) {
 	var result *request.Usage
 	events := 0
 	terminated := false
-	for len(responseBytes) > 0 {
-		line := responseBytes
-		if i := bytes.IndexByte(responseBytes, '\n'); i >= 0 {
-			line = responseBytes[:i]
-			responseBytes = responseBytes[i+1:]
-		} else {
-			responseBytes = nil
-		}
-		if n := len(line); n > 0 && line[n-1] == '\r' {
-			line = line[:n-1]
-		}
-		if len(line) < len("data:") || line[0] != 'd' || line[1] != 'a' || line[2] != 't' || line[3] != 'a' || line[4] != ':' {
-			continue
-		}
-		payload := line[len("data:"):]
-		if len(payload) > 0 && payload[0] == ' ' {
-			payload = payload[1:]
-		}
-		if reqcommon.SSEIsDone(payload) {
+	for line := range bytes.SplitSeq(responseBytes, []byte("\n")) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if !ok || reqcommon.SSEIsDone(payload) {
 			continue
 		}
 		events++

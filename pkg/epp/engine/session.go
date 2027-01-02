@@ -280,10 +280,10 @@ type Session struct {
 	xRequestID string
 	lastErr    error
 
-	lastChunkReceived    time.Duration // monotonic offset of the previous streamed chunk
-	responseStatusCode   string
-	requestDroppedReason errcommon.RequestDroppedReason
-	runningRequestsGauge prometheus.Gauge
+	lastChunkReceivedTimestamp time.Time
+	responseStatusCode         string
+	requestDroppedReason       errcommon.RequestDroppedReason
+	runningRequestsGauge       prometheus.Gauge
 
 	disjointInput            fwkrh.DisjointInputTokens
 	sampleCompletionTokens   map[int]int
@@ -1327,7 +1327,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
 		s.ResponseCompleteTimestamp = respHeadersReceivedAt
-		s.handleResponseBodyAt(ctx, nil, true, time.Since(monotonicEpoch))
+		s.handleResponseBodyAt(ctx, nil, true, respHeadersReceivedAt)
 		action.DynamicMetadata = s.Response.DynamicMetadata
 	}
 	s.responseProcessingDuration += time.Since(respHeadersReceivedAt)
@@ -1382,7 +1382,8 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 
 	switch {
 	case s.ModelServerStreaming:
-		out := s.handleStreamingChunkAt(ctx, chunk, endOfStream, time.Time{})
+		respBodyStart := time.Now()
+		out := s.handleStreamingChunkAt(ctx, chunk, endOfStream, respBodyStart, respBodyStart)
 		return out, s.Response.DynamicMetadata
 	case s.opaqueResponse:
 		respBodyStart := time.Now()
@@ -1394,7 +1395,7 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		if endOfStream {
 			s.responseComplete = true
 			s.ResponseCompleteTimestamp = respBodyStart
-			s.handleResponseBodyAt(ctx, nil, true, time.Since(monotonicEpoch))
+			s.handleResponseBodyAt(ctx, nil, true, respBodyStart)
 		}
 		s.responseProcessingDuration += time.Since(respBodyStart)
 		return chunk, s.Response.DynamicMetadata
@@ -1413,7 +1414,7 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		s.responseComplete = true
 		s.ResponseCompleteTimestamp = start
 		s.observeToolCallingResponse(body, true, false)
-		s.handleResponseBodyAt(ctx, body, true, time.Since(monotonicEpoch))
+		s.handleResponseBodyAt(ctx, body, true, start)
 		body, _ = s.rewriteModelName(body)
 		if s.responseHeadersReceivedAt.IsZero() {
 			s.responseProcessingDuration += time.Since(start)
@@ -1435,35 +1436,27 @@ func (s *Session) OnResponseBodyCompleteAt(ctx context.Context, completedAt time
 		return s.OnResponseBodyChunk(ctx, nil, true)
 	}
 	ctx = s.activeContext(ctx)
+	start := time.Now()
 	if completedAt.IsZero() {
-		completedAt = time.Now()
+		completedAt = start
 	}
-	out := s.handleStreamingChunkAt(ctx, nil, true, completedAt)
+	out := s.handleStreamingChunkAt(ctx, nil, true, completedAt, start)
 	return out, s.Response.DynamicMetadata
 }
 
-// monotonicEpoch anchors the monotonic clock readings of the response chunk
-// path. Subtracting one nanosecond guarantees time.Since(monotonicEpoch) > 0
-// so 0 stays a safe "unset" sentinel for lastChunkReceived even on coarse clocks.
-var monotonicEpoch = time.Now().Add(-time.Nanosecond)
-
-// handleStreamingChunkAt processes one chunk of a streaming response and
-// returns the bytes to forward. at is the chunk's arrival time when the caller
-// already has it; a zero at reads the wall clock only where it is recorded.
-func (s *Session) handleStreamingChunkAt(ctx context.Context, chunk []byte, endOfStream bool, at time.Time) []byte {
-	start := time.Since(monotonicEpoch)
+// handleStreamingChunkAt processes one chunk of a streaming response received
+// at at, and returns the bytes to forward. An end-of-stream chunk completes the
+// response at at. start is when the session began processing the chunk.
+func (s *Session) handleStreamingChunkAt(ctx context.Context, chunk []byte, endOfStream bool, at, start time.Time) []byte {
 	if endOfStream {
 		s.responseComplete = true
-		if at.IsZero() {
-			at = time.Now()
-		}
 		s.ResponseCompleteTimestamp = at
 	}
 	s.observeToolCallingResponse(chunk, endOfStream, false)
-	s.handleResponseBodyAt(ctx, chunk, endOfStream, start)
+	s.handleResponseBodyAt(ctx, chunk, endOfStream, at)
 	out := s.dropRequestedUsageFrame(chunk, endOfStream)
 	out = s.rewriteStreamedModelName(out, endOfStream)
-	s.responseProcessingDuration += time.Since(monotonicEpoch) - start
+	s.responseProcessingDuration += time.Since(start)
 	return out
 }
 
@@ -1484,7 +1477,7 @@ func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]stri
 // handleResponseBody parses response bytes, merges usage, records response
 // metrics on end-of-stream, and invokes Director.HandleResponseBody.
 func (s *Session) handleResponseBody(ctx context.Context, responseBytes []byte, endOfStream bool) {
-	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Since(monotonicEpoch))
+	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Now())
 }
 
 // sseChunkParser is implemented by parsers that can extract everything the
@@ -1501,7 +1494,7 @@ func (s *Session) isPrefillProgress(contentType string, chunk []byte) bool {
 		grpcframe.IsContentType(contentType) && vllmwire.OnlyPrefillProgress(chunk)
 }
 
-func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, mono time.Duration) {
+func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, now time.Time) {
 	if s.apiSurface == reqcommon.APISurfaceUnknown && !s.headersReceived && s.Request != nil {
 		if path := s.Request.Headers[":path"]; path != "" {
 			s.apiSurface = reqcommon.DetectAPISurface(path)
@@ -1520,23 +1513,19 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	beforeContent := isEventStream && s.sseOpening.OnlyComments(responseBytes) ||
 		s.isPrefillProgress(contentType, responseBytes)
 	if !beforeContent && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		if endOfStream && !s.ResponseCompleteTimestamp.IsZero() {
-			s.FirstTokenTimestamp = s.ResponseCompleteTimestamp
-		} else {
-			s.FirstTokenTimestamp = time.Now()
-		}
+		s.FirstTokenTimestamp = now
 	}
 
 	if !beforeContent && s.ModelServerStreaming && len(responseBytes) > 0 {
-		if s.lastChunkReceived != 0 {
-			itl := (mono - s.lastChunkReceived).Seconds()
+		if !s.lastChunkReceivedTimestamp.IsZero() {
+			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
 			if itl >= 0 && s.itlObserver == nil {
 				fairnessID, priority := s.extractFairnessAndPriority()
 				s.itlObserver = metrics.InterTokenLatencyObserver(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
 			}
 			metrics.ObserveInterTokenLatency(ctx, s.itlObserver, itl)
 		}
-		s.lastChunkReceived = mono
+		s.lastChunkReceivedTimestamp = now
 	}
 
 	if s.sseObserver != nil {
@@ -1580,7 +1569,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		if err != nil {
 			logger.Error(err, "parsing response: failed to resolve parser")
 		} else if len(parseBytes) > 0 || endOfStream {
-			parseStart := time.Since(monotonicEpoch)
+			parseStart := time.Now()
 			var chunkParsed fwkrh.ParsedResponse
 			if isEventStream && len(parseBytes) > 0 {
 				if sseParser, ok := parser.(sseChunkParser); ok {
@@ -1591,7 +1580,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 			if parsedResp == nil {
 				parsedResp, err = parser.ParseResponse(ctx, parseBytes, s.Response.Headers, endOfStream)
 			}
-			elapsed := (time.Since(monotonicEpoch) - parseStart).Seconds()
+			elapsed := time.Since(parseStart).Seconds()
 			if s.responseParserLatencyObserver == nil {
 				name := parser.TypedName()
 				s.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
