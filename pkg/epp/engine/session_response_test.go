@@ -2358,4 +2358,3 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 		})
 	}
 }
-
